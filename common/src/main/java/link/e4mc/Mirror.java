@@ -209,23 +209,28 @@ public class Mirror {
     }
 
     public static void sendSuccessToSource(CommandSourceStack source, Component message) {
-        sendGenericMessageToSource(source, message, SUCCESS_METHOD_NAMES);
-    }
-
-    public static void sendFailureToSource(CommandSourceStack source, Component message) {
-        sendGenericMessageToSource(source, message, FAILURE_METHOD_NAMES);
-    }
-
-    private static void sendGenericMessageToSource(CommandSourceStack source, Component message, String[] methodNames) {
         Class<CommandSourceStack> clazz = CommandSourceStack.class;
-        for (String methodName : methodNames) {
+        for (String methodName : SUCCESS_METHOD_NAMES) {
             try {
                 Method method = clazz.getMethod(methodName, Component.class, boolean.class);
                 method.invoke(source, message, true);
+                return;
             } catch (NoSuchMethodException | IllegalAccessException | InvocationTargetException ignored) {}
             try {
                 Method method = clazz.getMethod(methodName, Supplier.class, boolean.class);
                 method.invoke(source, (Supplier<Component>) () -> message, true);
+                return;
+            } catch (NoSuchMethodException | IllegalAccessException | InvocationTargetException ignored) {}
+        }
+    }
+
+    public static void sendFailureToSource(CommandSourceStack source, Component message) {
+        Class<CommandSourceStack> clazz = CommandSourceStack.class;
+        for (String methodName : FAILURE_METHOD_NAMES) {
+            try {
+                Method method = clazz.getMethod(methodName, Component.class);
+                method.invoke(source, message);
+                return;
             } catch (NoSuchMethodException | IllegalAccessException | InvocationTargetException ignored) {}
         }
     }

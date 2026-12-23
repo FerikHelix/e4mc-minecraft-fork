@@ -1,23 +1,22 @@
 package link.e4mc.dialtone;
 
-import io.netty.channel.AbstractServerChannel;
-import io.netty.channel.ChannelConfig;
-import io.netty.channel.DefaultChannelConfig;
-import io.netty.channel.EventLoop;
+import io.netty.channel.*;
 import link.e4mc.E4mcClient;
-import link.e4mc.QuiclimeSession;
 import link.e4mc.iroh.Endpoint;
-import link.e4mc.iroh.NativeException;
 import link.e4mc.iroh.Resolvable;
 
 import java.net.SocketAddress;
-import java.nio.charset.StandardCharsets;
 
 public class DialtoneServerChannel extends AbstractServerChannel {
     private final ChannelConfig config = new DefaultChannelConfig(this);
-    Endpoint endpoint;
-    Thread dispatcher;
-    boolean closed = false;
+    private volatile Endpoint endpoint;
+    private volatile DialtoneDispatcher dispatcher;
+    private volatile boolean closed = false;
+
+    /** Takes ownership of the endpoint. */
+    public DialtoneServerChannel(Endpoint endpoint) {
+        this.endpoint = endpoint;
+    }
 
     @Override
     protected boolean isCompatible(EventLoop loop) {
@@ -26,26 +25,13 @@ public class DialtoneServerChannel extends AbstractServerChannel {
 
     @Override
     protected SocketAddress localAddress0() {
-        return new DialtoneAddress(endpoint.address());
+        var endpoint = this.endpoint;
+        return endpoint == null ? null : new DialtoneAddress(endpoint.address());
     }
 
     @Override
-    protected void doBind(SocketAddress localAddress) throws Exception {
-        this.endpoint = new Endpoint(new byte[][]{"e4mc-dialtone".getBytes(StandardCharsets.UTF_8)}, QuiclimeSession.getRelayMap());
-        this.dispatcher = new Thread(() -> {
-                while (true) {
-                    try {
-                        Runnable polled = endpoint.pollCallbackLoop();
-                        polled.run();
-                    } catch (NativeException e) {
-                        E4mcClient.LOGGER.error("poll exc, stopping", e);
-                        throw e;
-                    } catch (Throwable e) {
-                        E4mcClient.LOGGER.error("poll exc, continuing", e);
-                    }
-                }
-        }, "Dialtone Server Dispatcher");
-        this.dispatcher.setDaemon(true);
+    protected void doBind(SocketAddress localAddress) {
+        this.dispatcher = new DialtoneDispatcher(endpoint, "Dialtone Server Dispatcher");
         this.dispatcher.start();
         endpoint.watchAddress(new Resolvable<>() {
             @Override
@@ -64,38 +50,57 @@ public class DialtoneServerChannel extends AbstractServerChannel {
 
     @Override
     protected void doClose() {
-        endpoint.closeAsync().join();
-        endpoint.close();
-        dispatcher.interrupt();
-        endpoint = null;
-        dispatcher = null;
         closed = true;
+        var endpoint = this.endpoint;
+        this.endpoint = null;
+        if (endpoint == null) {
+            return;
+        }
+        if (dispatcher != null) {
+            dispatcher.shutdown(endpoint::closeAsync, endpoint::close);
+        } else {
+            // Never bound, so nothing would deliver the result of closing it asynchronously
+            var thread = new Thread(endpoint::close, "Dialtone Server Close");
+            thread.setDaemon(true);
+            thread.start();
+        }
     }
 
     @Override
-    protected void doBeginRead() throws Exception {
-        endpoint.accept().thenAccept(preconn -> {
+    protected void doBeginRead() {
+        var endpoint = this.endpoint;
+        if (endpoint == null) {
+            return;
+        }
+        endpoint.accept().whenComplete((pending, t) -> eventLoop().execute(() -> {
+            if (t != null) {
+                if (!closed) {
+                    pipeline().fireExceptionCaught(t);
+                }
+                return;
+            }
+            if (closed) {
+                pending.thenAccept(conn -> {
+                    if (conn != null) {
+                        conn.close(0, new byte[0]);
+                    }
+                });
+                return;
+            }
             E4mcClient.LOGGER.info("preconn accepted, dialtone child registered");
             var channel = new DialtoneChannel(this);
+            // On the event loop this registers the child before returning, which it needs for the callbacks below
             pipeline().fireChannelRead(channel);
             pipeline().fireChannelReadComplete();
-            preconn.thenAccept(conn -> {
-                E4mcClient.LOGGER.info("conn accepted, dialtone child pre-active");
-                channel.connection = conn;
-                conn.acceptBi().thenAccept(bidi -> {
-                    E4mcClient.LOGGER.info("bidi accepted, dialtone child active");
-                    channel.stream = bidi;
-                    channel.pipeline().fireChannelActive();
-                });
-            }).exceptionally(e -> {
-                channel.pipeline().fireChannelInactive();
-                pipeline().fireExceptionCaught(e);
-                return null;
-            });
-        }).exceptionally(e -> {
-            pipeline().fireExceptionCaught(e);
-            return null;
-        });
+            channel.establish(pending.thenApply(conn -> conn == null ? null : DialtoneConnection.of(conn)), DialtoneConnection::acceptStream)
+                    .exceptionally(e -> {
+                        if (!closed) {
+                            E4mcClient.LOGGER.warn("Failed to accept a Dialtone connection", e);
+                        }
+                        channel.close();
+                        return null;
+                    });
+        }));
     }
 
     @Override
@@ -110,6 +115,6 @@ public class DialtoneServerChannel extends AbstractServerChannel {
 
     @Override
     public boolean isActive() {
-        return endpoint != null;
+        return dispatcher != null && !closed;
     }
 }

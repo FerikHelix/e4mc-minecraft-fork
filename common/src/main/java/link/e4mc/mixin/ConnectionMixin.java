@@ -27,7 +27,17 @@ public abstract class ConnectionMixin implements DialtoneConnectionExtensions {
 
     @Shadow private Channel channel;
     @Unique
-    private static DialtoneAddress e4mc$smuggledDialtoneAddress = null;
+    private static final ThreadLocal<DialtoneAddress> e4mc$smuggledDialtoneAddress = new ThreadLocal<>();
+
+    // Always overwrites, as a previous attempt may have failed before using up its address
+    @Unique
+    private static void e4mc$smuggleDialtoneAddress(InetSocketAddress inetSocketAddress) {
+        if (inetSocketAddress instanceof SmugglersInetSocketAddress smuggledAddress) {
+            e4mc$smuggledDialtoneAddress.set(new DialtoneAddress(smuggledAddress.ticket));
+        } else {
+            e4mc$smuggledDialtoneAddress.remove();
+        }
+    }
 
     @Override
     public byte[] e4mc$exportKeyingMaterial(byte[] label, byte[] context, int length) {
@@ -47,28 +57,22 @@ public abstract class ConnectionMixin implements DialtoneConnectionExtensions {
 
     @Inject(method = "/^(connect|method_52271|m_290025_)$/", at = @At("HEAD"), require = 0)
     private static void hijackStart(InetSocketAddress inetSocketAddress, @Coerce Object obj, Connection connection, CallbackInfoReturnable<ChannelFuture> cir) {
-        if (inetSocketAddress instanceof SmugglersInetSocketAddress smuggledAddress) {
-            e4mc$smuggledDialtoneAddress = new DialtoneAddress(smuggledAddress.ticket);
-        }
+        e4mc$smuggleDialtoneAddress(inetSocketAddress);
     }
 
     @Surrogate
     private static void hijackStart(InetSocketAddress inetSocketAddress, boolean bl, Connection connection, CallbackInfoReturnable<ChannelFuture> cir) {
-        if (inetSocketAddress instanceof SmugglersInetSocketAddress smuggledAddress) {
-            e4mc$smuggledDialtoneAddress = new DialtoneAddress(smuggledAddress.ticket);
-        }
+        e4mc$smuggleDialtoneAddress(inetSocketAddress);
     }
 
     @Inject(method = "name=/^(connectToServer|method_10753|m_178300_)$/ desc=/^\\(Ljava\\/net\\/InetSocketAddress;Z\\)L.+;$/", at = @At("HEAD"), require = 0)
     private static void hijackStartAlt(InetSocketAddress inetSocketAddress, boolean bl, CallbackInfoReturnable<Connection> cir) {
-        if (inetSocketAddress instanceof SmugglersInetSocketAddress smuggledAddress) {
-            e4mc$smuggledDialtoneAddress = new DialtoneAddress(smuggledAddress.ticket);
-        }
+        e4mc$smuggleDialtoneAddress(inetSocketAddress);
     }
 
     @ModifyArg(method = "/^(connect|method_52271|m_290025_|connectToServer|method_10753|m_178300_)$/", at = @At(value = "INVOKE", target = "Lio/netty/bootstrap/Bootstrap;channel(Ljava/lang/Class;)Lio/netty/bootstrap/AbstractBootstrap;"))
     private static Class hijackChannel(Class clazz) {
-        if (e4mc$smuggledDialtoneAddress != null) {
+        if (e4mc$smuggledDialtoneAddress.get() != null) {
             return DialtoneChannel.class;
         } else {
             return clazz;
@@ -77,7 +81,7 @@ public abstract class ConnectionMixin implements DialtoneConnectionExtensions {
 
     @ModifyArg(method = "/^(connect|method_52271|m_290025_|connectToServer|method_10753|m_178300_)$/", at = @At(value = "INVOKE", target = "Lio/netty/bootstrap/Bootstrap;group(Lio/netty/channel/EventLoopGroup;)Lio/netty/bootstrap/AbstractBootstrap;"))
     private static EventLoopGroup hijackGroup(EventLoopGroup group) {
-        if (e4mc$smuggledDialtoneAddress != null) {
+        if (e4mc$smuggledDialtoneAddress.get() != null) {
             return DialtoneAmbientSession.INSTANCE.group;
         } else {
             return group;
@@ -86,10 +90,10 @@ public abstract class ConnectionMixin implements DialtoneConnectionExtensions {
 
     @WrapOperation(method = "/^(connect|method_52271|m_290025_|connectToServer|method_10753|m_178300_)$/", at = @At(value = "INVOKE", target = "Lio/netty/bootstrap/Bootstrap;connect(Ljava/net/InetAddress;I)Lio/netty/channel/ChannelFuture;"))
     private static ChannelFuture hijackConnect(Bootstrap instance, InetAddress inetHost, int inetPort, Operation<ChannelFuture> operation) {
-        if (e4mc$smuggledDialtoneAddress != null) {
-            var ret = instance.connect(e4mc$smuggledDialtoneAddress);
-            e4mc$smuggledDialtoneAddress = null;
-            return ret;
+        if (e4mc$smuggledDialtoneAddress.get() != null) {
+            var address = e4mc$smuggledDialtoneAddress.get();
+            e4mc$smuggledDialtoneAddress.remove();
+            return instance.connect(address);
         } else {
             return operation.call(instance, inetHost, inetPort);
         }

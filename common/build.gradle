@@ -12,6 +12,16 @@ dependencies {
     implementation 'folk.sisby:kaleido-config:0.3.3+1.3.2'
     implementation("io.netty:netty-all:4.2.9.Final")
     implementation("link.e4mc:iroh-java:${rootProject.iroh_java_version}")
+
+    testImplementation(platform("org.junit:junit-bom:5.11.4"))
+    testImplementation("org.junit.jupiter:junit-jupiter")
+    testRuntimeOnly("org.junit.platform:junit-platform-launcher")
+}
+
+test {
+    useJUnitPlatform()
+    systemProperty 'io.netty.leakDetection.level', 'paranoid'
+    workingDir = temporaryDir // Minecraft's logging config writes to the working directory
 }
 
 configurations {
@@ -28,7 +38,7 @@ tasks.register('unstubbedJar', Jar) {
 tasks.register('unstubbedSourcesJar', Jar) {
     archiveClassifier = 'unstubbed-sources'
 
-    from zipTree(jar.archiveFile)
+    from zipTree(sourcesJar.archiveFile)
     exclude("link/e4mc/Agnos.java")
 }
 

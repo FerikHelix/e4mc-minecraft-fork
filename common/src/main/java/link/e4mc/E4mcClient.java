@@ -12,7 +12,7 @@ import org.slf4j.LoggerFactory;
 
 public class E4mcClient {
     public static final String MOD_ID = "e4mc";
-    public static QuiclimeSession session;
+    public static final SessionSlot<QuiclimeSession> SESSION = new SessionSlot<>();
     public static final Logger LOGGER = LoggerFactory.getLogger(E4mcClient.MOD_ID);
 
     public static boolean badurl = false;
@@ -53,8 +53,7 @@ public class E4mcClient {
                             }
                         })
                         .then(Commands.literal("stop").executes(ctx -> {
-                            if ((session != null) && (session.state != QuiclimeSession.State.STOPPED)) {
-                                session.stop();
+                            if (SESSION.stop()) {
                                 Mirror.sendSuccessToSource(ctx.getSource(), Mirror.translatable("text.e4mc_minecraft.closeServer"));
                             } else {
                                 Mirror.sendFailureToSource(ctx.getSource(), Mirror.translatable("text.e4mc_minecraft.serverAlreadyClosed"));
@@ -74,10 +73,8 @@ public class E4mcClient {
                             return 1;
                         }))
                         .then(Commands.literal("restart").executes(ctx -> {
-                            if ((session != null) && (session.state != QuiclimeSession.State.STARTED)) {
-                                session.stop();
-                                session = new QuiclimeSession(session.handler, session.group);
-                                session.startAsync();
+                            if (!SESSION.restart()) {
+                                Mirror.sendFailureToSource(ctx.getSource(), Mirror.translatable("text.e4mc_minecraft.serverAlreadyClosed"));
                             }
                             return 1;
                         }))

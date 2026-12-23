@@ -4,27 +4,43 @@ import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.*;
 import io.netty.util.internal.StringUtil;
-import link.e4mc.E4mcClient;
-import link.e4mc.iroh.Connection;
 import link.e4mc.iroh.Endpoint;
-import link.e4mc.iroh.Native;
-import link.e4mc.iroh.Stream;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
+import java.io.ByteArrayOutputStream;
 import java.net.SocketAddress;
-import java.nio.ByteBuffer;
-import java.nio.charset.StandardCharsets;
-import java.util.HexFormat;
-import java.util.concurrent.atomic.AtomicBoolean;
+import java.nio.channels.ClosedChannelException;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Function;
 
 public class DialtoneChannel extends AbstractChannel {
+    private static final Logger LOGGER = LoggerFactory.getLogger("e4mc");
+    private static final int LINGER_SECONDS = 5;
     private static final ChannelMetadata METADATA = new ChannelMetadata(false);
     private final ChannelConfig config = new DefaultChannelConfig(this);
-    Endpoint endpoint;
-    Connection connection;
-    Stream stream;
-    volatile boolean closed = false;
-    AtomicBoolean readInFlight = new AtomicBoolean(false);
-    AtomicBoolean writeInFlight = new AtomicBoolean(false);
+    private volatile Endpoint endpoint;
+    private volatile DialtoneConnection connection;
+    private volatile DialtoneStream stream;
+    private volatile boolean closed = false;
+    private final DialtoneSender.Listener senderListener = new DialtoneSender.Listener() {
+        @Override
+        public void onProgress() {
+            ((DialtoneUnsafe) unsafe()).flush0();
+        }
+
+        @Override
+        public void onFailure(Throwable cause) {
+            LOGGER.debug("Failed to write to a Dialtone connection, closing it", cause);
+            close();
+        }
+    };
+    // Only used on the event loop
+    private boolean readInFlight = false;
+    private DialtoneSender sender;
 
     public DialtoneChannel() {
         super(null);
@@ -32,7 +48,6 @@ public class DialtoneChannel extends AbstractChannel {
 
     DialtoneChannel(DialtoneServerChannel parent) {
         super(parent);
-        endpoint = parent.endpoint;
     }
 
     public byte[] exportKeyingMaterial(byte[] label, byte[] context, int length) {
@@ -40,7 +55,38 @@ public class DialtoneChannel extends AbstractChannel {
     }
 
     public String debugInfo() {
-        return connection.debugInfo();
+        var connection = this.connection;
+        return connection == null ? "not connected" : connection.debugInfo();
+    }
+
+    /**
+     * Makes the channel active once both the connection and its stream are there. If the channel is closed before that,
+     * whatever still arrives is closed too.
+     */
+    CompletableFuture<Void> establish(
+            CompletableFuture<DialtoneConnection> connecting,
+            Function<DialtoneConnection, CompletableFuture<DialtoneStream>> streamOpener
+    ) {
+        return connecting.thenComposeAsync(conn -> {
+            if (conn == null) {
+                // Iroh accepts nothing instead of failing when the endpoint closes
+                return CompletableFuture.failedFuture(new ClosedChannelException());
+            }
+            if (closed) {
+                conn.close();
+                return CompletableFuture.failedFuture(new ClosedChannelException());
+            }
+            connection = conn;
+            return streamOpener.apply(conn);
+        }, eventLoop()).thenAcceptAsync(opened -> {
+            if (closed) {
+                opened.close();
+                throw new CompletionException(new ClosedChannelException());
+            }
+            sender = new DialtoneSender(opened, eventLoop(), senderListener);
+            stream = opened;
+            pipeline().fireChannelActive();
+        }, eventLoop());
     }
 
     @Override
@@ -55,12 +101,16 @@ public class DialtoneChannel extends AbstractChannel {
 
     @Override
     protected SocketAddress localAddress0() {
-        return new DialtoneAddress(endpoint.address());
+        if (parent() != null) {
+            return parent().localAddress();
+        }
+        return endpoint == null ? null : new DialtoneAddress(endpoint.address());
     }
 
     @Override
     protected SocketAddress remoteAddress0() {
-        return new DialtoneAddress(connection.peerAddress());
+        var connection = this.connection;
+        return connection == null ? null : new DialtoneAddress(connection.peerAddress());
     }
 
     @Override
@@ -73,102 +123,80 @@ public class DialtoneChannel extends AbstractChannel {
         doClose();
     }
 
+    // Netty fires channelInactive and completes the close future, so always close through close() instead of calling this
     @Override
     protected void doClose() {
-//        E4mcClient.LOGGER.info("doClose called");
         closed = true;
-        stream.close();
-        connection.close(0, new byte[0]);
-        stream = null;
-        connection = null;
-        pipeline().fireChannelInactive();
+        var stream = this.stream;
+        var connection = this.connection;
+        this.stream = null;
+        this.connection = null;
+        if (stream == null) {
+            if (connection != null) {
+                connection.close();
+            }
+            return;
+        }
+        // Accepted data still has to arrive, such as the reason for a disconnect. But don't wait forever for the peer
+        sender.whenDrained(() -> {
+            stream.close();
+            connection.close();
+        });
+        try {
+            eventLoop().schedule(sender::giveUp, LINGER_SECONDS, TimeUnit.SECONDS);
+        } catch (RejectedExecutionException e) {
+            // The event loop is shutting down, so completed writes wouldn't be noticed either
+            sender.giveUp();
+        }
     }
 
     @Override
     protected void doBeginRead() {
-        if (!isActive()) {
+        var stream = this.stream;
+        if (stream == null || readInFlight) {
             return;
         }
-        if (readInFlight.compareAndExchange(false, true)) {
-//            E4mcClient.LOGGER.info("doBeginRead called but a read was already in flight");
-            return;
-        }
-//        E4mcClient.LOGGER.info("doBeginRead called");
-        stream.readIrohStreamByteArray(65536).thenAccept(arr -> {
-            readInFlight.set(false);
-            if (arr == null) {
-                if (!closed) {
-                    doClose();
-                }
+        readInFlight = true;
+        stream.read(65536).whenComplete((arr, t) -> eventLoop().execute(() -> {
+            readInFlight = false;
+            if (closed) {
                 return;
             }
-//            E4mcClient.LOGGER.info("received {}", HexFormat.of().formatHex(arr));
-            pipeline().fireChannelRead(Unpooled.wrappedBuffer(arr));
-            pipeline().fireChannelReadComplete();
-        }).exceptionally(t -> {
-            readInFlight.set(false);
-//            E4mcClient.LOGGER.info("error reading", t);
-            if (!closed) {
+            if (t != null) {
                 pipeline().fireExceptionCaught(t);
+            } else if (arr == null) {
+                // The peer is gone, so there's no use in waiting for it to receive the rest
+                sender.giveUp();
+                close();
+            } else {
+                pipeline().fireChannelRead(Unpooled.wrappedBuffer(arr));
+                pipeline().fireChannelReadComplete();
             }
-            return null;
-        });
+        }));
+    }
+
+    @Override
+    protected Object filterOutboundMessage(Object msg) {
+        if (msg instanceof ByteBuf) {
+            return msg;
+        }
+        throw new UnsupportedOperationException("unsupported message type: " + StringUtil.simpleClassName(msg));
     }
 
     @Override
     protected void doWrite(ChannelOutboundBuffer in) {
-        if (writeInFlight.compareAndExchange(false, true)) {
-//            E4mcClient.LOGGER.info("doWrite called but a write was already in flight");
-            return;
-        }
-//        E4mcClient.LOGGER.info("doWrite called");
-        while (true) {
-            Object msg = in.current();
-            if (msg == null) {
-                writeInFlight.set(false);
+        // What doesn't fit stays in the outbound buffer, which makes the channel unwritable if it becomes too much
+        while (in.current() instanceof ByteBuf buf) {
+            int length = buf.readableBytes();
+            int accepted = sender.offer(buf);
+            if (accepted < length) {
+                in.removeBytes(accepted);
                 break;
             }
-            if (msg instanceof ByteBuf buf) {
-                if (!buf.isReadable()) {
-                    in.remove();
-                    writeInFlight.set(false);
-                    continue;
-                }
-                ByteBuffer byteBuffer = null;
-                try {
-                    byteBuffer = buf.nioBuffer();
-                    if (!byteBuffer.isDirect()) {
-                        byteBuffer = null;
-                    }
-                } catch (UnsupportedOperationException ignored) {
-                }
-                try {
-                    if (byteBuffer == null) {
-//                        E4mcClient.LOGGER.warn("written ByteBuf is not a Direct ByteBuffer; Falling back to bytearray");
-                        byte[] arr = new byte[buf.readableBytes()];
-                        buf.readBytes(arr, 0, buf.readableBytes());
-//                        E4mcClient.LOGGER.info("synchronously sending {}", HexFormat.of().formatHex(arr));
-                        stream.writeIrohStreamByteArray(arr, 0, arr.length).thenAccept(nothing -> {
-                            in.remove();
-                            writeInFlight.set(false);
-                        }).join();
-                    } else {
-                        assert byteBuffer.remaining() == buf.readableBytes();
-//                        E4mcClient.LOGGER.info("synchronously sending {} bytes (buf)", byteBuffer.remaining());
-                        stream.writeIrohStreamByteBuffer(byteBuffer, byteBuffer.position(), byteBuffer.remaining()).join();
-                        in.remove();
-                        writeInFlight.set(false);
-                    }
-                } catch (Throwable e) {
-                    in.remove(e);
-                    writeInFlight.set(false);
-                }
-            } else {
-                in.remove(new UnsupportedOperationException(
-                        "unsupported message type: " + StringUtil.simpleClassName(msg)));
-                writeInFlight.set(false);
-            }
+            sender.send();
+            in.remove();
         }
+        sender.send();
     }
 
     @Override
@@ -192,6 +220,12 @@ public class DialtoneChannel extends AbstractChannel {
     }
 
     private class DialtoneUnsafe extends AbstractUnsafe {
+        // Makes it accessible to the channel
+        @Override
+        protected void flush0() {
+            super.flush0();
+        }
+
         @Override
         public void connect(SocketAddress remoteAddress, SocketAddress localAddress, ChannelPromise promise) {
             if (!promise.setUncancellable() || !ensureOpen(promise)) {
@@ -200,27 +234,21 @@ public class DialtoneChannel extends AbstractChannel {
 
             try {
                 if (remoteAddress instanceof DialtoneAddress dialtoneAddress) {
-                    if (DialtoneAmbientSession.INSTANCE.endpoint == null) {
-                        DialtoneAmbientSession.INSTANCE.start();
-                    }
-                    endpoint = DialtoneAmbientSession.INSTANCE.endpoint;
-                    DialtoneAmbientSession.INSTANCE
-                            .endpoint
-                            .connect(dialtoneAddress.actualAddress, "e4mc-dialtone".getBytes(StandardCharsets.UTF_8))
-                            .thenAccept(conn -> {
-                                connection = conn;
-                                conn.openBi().thenAccept(bidi -> {
-                                    stream = bidi;
-                                    pipeline().fireChannelActive();
-                                    safeSetSuccess(promise);
-                                }).exceptionally(t -> {
-                                    safeSetFailure(promise, annotateConnectException(t, remoteAddress));
-                                    return null;
-                                });
-                            }).exceptionally(t -> {
-                                safeSetFailure(promise, annotateConnectException(t, remoteAddress));
-                                return null;
-                            });
+                    var connecting = DialtoneAmbientSession.INSTANCE
+                            .endpoint()
+                            .thenCompose(started -> {
+                                endpoint = started;
+                                return started.connect(dialtoneAddress.actualAddress, DialtoneAmbientSession.ALPN);
+                            })
+                            .thenApply(DialtoneConnection::of);
+                    establish(connecting, DialtoneConnection::openStream).whenComplete((nothing, t) -> {
+                        if (t == null) {
+                            safeSetSuccess(promise);
+                        } else {
+                            var cause = t instanceof CompletionException && t.getCause() != null ? t.getCause() : t;
+                            safeSetFailure(promise, annotateConnectException(cause, remoteAddress));
+                        }
+                    });
                 } else {
                     throw new UnsupportedOperationException();
                 }

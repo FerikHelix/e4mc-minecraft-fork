@@ -1,10 +1,8 @@
 package link.e4mc;
 
 import com.google.gson.Gson;
-import com.google.gson.JsonObject;
 import io.netty.bootstrap.Bootstrap;
 import io.netty.bootstrap.ServerBootstrap;
-import io.netty.buffer.ByteBuf;
 import io.netty.channel.*;
 import io.netty.channel.epoll.EpollDatagramChannel;
 import io.netty.channel.epoll.EpollEventLoopGroup;
@@ -16,147 +14,29 @@ import io.netty.channel.nio.NioEventLoopGroup;
 import io.netty.channel.nio.NioIoHandler;
 import io.netty.channel.socket.DatagramChannel;
 import io.netty.channel.socket.nio.NioDatagramChannel;
-import io.netty.handler.codec.ByteToMessageCodec;
 import io.netty.incubator.codec.quic.*;
 import link.e4mc.dialtone.DialtoneAddress;
+import link.e4mc.dialtone.DialtoneAmbientSession;
 import link.e4mc.dialtone.DialtoneServerChannel;
 import link.e4mc.iroh.Endpoint;
-import net.minecraft.ChatFormatting;
-import net.minecraft.client.Minecraft;
-import net.minecraft.network.chat.Component;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.io.IOException;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.URI;
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
-import java.nio.charset.StandardCharsets;
-import java.util.List;
+import java.util.Arrays;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
-import java.util.function.Consumer;
 
-public class QuiclimeSession {
+public class QuiclimeSession implements SessionSlot.Session<QuiclimeSession> {
     private static final Gson gson = new Gson();
     private static final Logger LOGGER = LoggerFactory.getLogger(E4mcClient.MOD_ID);
     final ChannelHandler handler;
 
-    private static class ControlMessageCodec extends ByteToMessageCodec<ControlMessageCodec.ControlMessage> {
-        public ControlMessageCodec() {
-            super();
-        }
-
-        public interface ControlMessage {}
-
-        public static class ProbeCapabilitiesMessageServerbound implements ControlMessage {
-            String kind = "probe_capabilities";
-            public ProbeCapabilitiesMessageServerbound() {}
-        }
-
-        public static class RequestDomainAssignmentMessageServerbound implements ControlMessage {
-            String kind = "request_domain_assignment";
-            public RequestDomainAssignmentMessageServerbound() {}
-        }
-
-        public static class DialtoneRegisterTicketMessageServerbound implements ControlMessage {
-            String kind = "dialtone_register_ticket";
-            String ticket;
-            public DialtoneRegisterTicketMessageServerbound(String ticket) {
-                this.ticket = ticket;
-            }
-        }
-
-        public static class DomainAssignmentCompleteMessageClientbound implements ControlMessage {
-            String kind = "domain_assignment_complete";
-            String domain;
-            public DomainAssignmentCompleteMessageClientbound(String domain) {
-                this.domain = domain;
-            }
-        }
-
-        public static class RequestMessageBroadcastMessageClientbound implements ControlMessage {
-            String kind = "request_message_broadcast";
-            String message;
-            public RequestMessageBroadcastMessageClientbound(String message) {
-                this.message = message;
-            }
-        }
-
-        public static class HasCapabilitiesMessageClientbound implements ControlMessage {
-            String kind = "has_capabilities";
-            String[] caps;
-            public HasCapabilitiesMessageClientbound(String[] caps) {
-                this.caps = caps;
-            }
-        }
-
-        public static class TicketRegisteredMessageClientbound implements ControlMessage {
-            String kind = "ticket_registered";
-            public TicketRegisteredMessageClientbound() {
-            }
-        }
-
-        public static class UnknownMessageMessageClientbound implements ControlMessage {
-            String kind = "ticket_registered";
-            public UnknownMessageMessageClientbound() {
-            }
-        }
-
-        @Override
-        protected void encode(ChannelHandlerContext ctx, ControlMessage msg, ByteBuf out) {
-            E4mcClient.LOGGER.info("writing {}", msg);
-            try {
-                byte[] json = gson.toJson(msg).getBytes(StandardCharsets.UTF_8);
-                writeVarInt(out, json.length);
-                out.writeBytes(json);
-            } catch (Throwable e) {
-                E4mcClient.LOGGER.error("weird", e);
-            }
-            E4mcClient.LOGGER.info("writing {} bytes", out.readableBytes());
-        }
-
-        @Override
-        protected void decode(ChannelHandlerContext ctx, ByteBuf in, List<Object> out) {
-            int size = in.getByte(in.readerIndex());
-            if (in.readableBytes() >= size + 1) {
-                in.skipBytes(1);
-                var buf = new byte[size];
-                in.readBytes(buf);
-                var json = gson.fromJson(new String(buf, StandardCharsets.UTF_8), JsonObject.class);
-                switch (json.get("kind").getAsString()) {
-                    case "domain_assignment_complete":
-                        out.add(gson.fromJson(json, DomainAssignmentCompleteMessageClientbound.class));
-                        break;
-                    case "request_message_broadcast":
-                        out.add(gson.fromJson(json, RequestMessageBroadcastMessageClientbound.class));
-                        break;
-                    case "has_capabilities":
-                        out.add(gson.fromJson(json, HasCapabilitiesMessageClientbound.class));
-                        break;
-                    case "ticket_registered":
-                        out.add(gson.fromJson(json, TicketRegisteredMessageClientbound.class));
-                        break;
-                    case "unknown_message":
-                        out.add(gson.fromJson(json, UnknownMessageMessageClientbound.class));
-                        break;
-                    default:
-                        throw new RuntimeException("Invalid message type!");
-                }
-            }
-        }
-    }
-
-    public State state = State.STARTING;
-    public Throwable failureCause = null;
-    public enum State {
-        STARTING,
-        STARTED,
-        UNHEALTHY,
-        STOPPING,
-        STOPPED
-    }
+    private final SessionLifecycle lifecycle = new SessionLifecycle();
+    private final HostNotifier notifier;
 
     static class BrokerResponse {
         String id;
@@ -165,16 +45,36 @@ public class QuiclimeSession {
     }
 
     final EventLoopGroup group;
-    private DatagramChannel datagramChannel;
-    private QuicChannel quicChannel;
-
-    private DialtoneServerChannel dialtoneChannel;
 
     public QuiclimeSession(ChannelHandler handler, EventLoopGroup group) {
-        this.handler = handler;
-        this.group = group;
+        this(handler, group, new ChatHostNotifier());
     }
 
+    QuiclimeSession(ChannelHandler handler, EventLoopGroup group, HostNotifier notifier) {
+        this.handler = handler;
+        this.group = group;
+        this.notifier = notifier;
+    }
+
+    @Override
+    public QuiclimeSession fresh() {
+        return new QuiclimeSession(handler, group, notifier);
+    }
+
+    SessionLifecycle.State state() {
+        return lifecycle.state();
+    }
+
+    Throwable failureCause() {
+        return lifecycle.failureCause();
+    }
+
+    @Override
+    public boolean isStopping() {
+        return lifecycle.isStopping();
+    }
+
+    @Override
     public void startAsync() {
         var thread = new Thread(this::start, "e4mc_minecraft-init");
         thread.setDaemon(true);
@@ -183,13 +83,9 @@ public class QuiclimeSession {
 
     private static BrokerResponse getRelay() throws Exception {
         if (Config.INSTANCE.useBroker.value()) {
-            var httpClient = HttpClient.newHttpClient();
-            var request = HttpRequest
-                    .newBuilder(new URI(Config.INSTANCE.brokerUrl.value()))
-                    .header("Accept", "application/json")
-                    .build();
-            LOGGER.info("broker req: {}", request);
-            var response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
+            var uri = new URI(Config.INSTANCE.brokerUrl.value());
+            LOGGER.info("broker req: {}", uri);
+            var response = Http.get(uri, "Accept", "application/json");
             LOGGER.info("broker resp: {}", response);
             if (response.statusCode() != 200) {
                 throw new RuntimeException();
@@ -205,13 +101,9 @@ public class QuiclimeSession {
     }
 
     public static String[] getRelayMap() throws Exception {
-        var httpClient = HttpClient.newHttpClient();
-        var request = HttpRequest
-                .newBuilder(new URI(Config.INSTANCE.dialtoneRelayMap.value()))
-                .header("Accept", "application/json")
-                .build();
-        LOGGER.info("relaymap req: {}", request);
-        var response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
+        var uri = new URI(Config.INSTANCE.dialtoneRelayMap.value());
+        LOGGER.info("relaymap req: {}", uri);
+        var response = Http.get(uri, "Accept", "application/json");
         LOGGER.info("relaymap resp: {}", response);
         if (response.statusCode() != 200) {
             throw new RuntimeException();
@@ -222,7 +114,12 @@ public class QuiclimeSession {
     public void start() {
         try {
             var relayInfo = getRelay();
+            if (lifecycle.isStopping()) {
+                return;
+            }
             LOGGER.info("using relay {}", relayInfo.id);
+            // Resolved here as this blocks, and the callbacks below run on the event loop
+            var relayAddress = new InetSocketAddress(InetAddress.getByName(relayInfo.host), relayInfo.port);
             QuicSslContext context = QuicSslContextBuilder
                     .forClient()
                     .applicationProtocols("quiclime")
@@ -263,9 +160,12 @@ public class QuiclimeSession {
                     .addListener(datagramChannelFuture -> {
                 if (!datagramChannelFuture.isSuccess()) {
                     fail(datagramChannelFuture.cause());
-                    throw new RuntimeException(datagramChannelFuture.cause());
+                    return;
                 }
-                datagramChannel = (DatagramChannel) ((ChannelFuture) datagramChannelFuture).channel();
+                var datagramChannel = ((ChannelFuture) datagramChannelFuture).channel();
+                if (!adopt(datagramChannel)) {
+                    return;
+                }
                 QuicChannel.newBootstrap(datagramChannel)
                         .streamHandler(handler)
                         .handler(new ChannelInboundHandlerAdapter() {
@@ -278,17 +178,21 @@ public class QuiclimeSession {
                             @Override
                             public void channelInactive(ChannelHandlerContext ctx) throws Exception {
                                 super.channelInactive(ctx);
-                                state = State.STOPPED;
+                                onRelayInactive();
                             }
                         })
-                        .remoteAddress(new InetSocketAddress(InetAddress.getByName(relayInfo.host), relayInfo.port))
+                        .remoteAddress(relayAddress)
                         .connect()
                         .addListener(quicChannelFuture -> {
                     if (!quicChannelFuture.isSuccess()) {
                         fail(quicChannelFuture.cause());
-                        throw new RuntimeException(quicChannelFuture.cause());
+                        return;
                     }
-                    quicChannel = (QuicChannel) quicChannelFuture.get();
+                    var quicChannel = (QuicChannel) quicChannelFuture.get();
+                    quicChannel.closeFuture().addListener(ignored -> datagramChannel.close());
+                    if (!adopt(quicChannel)) {
+                        return;
+                    }
                     quicChannel.createStream(QuicStreamType.BIDIRECTIONAL,
                             new ChannelInitializer<QuicStreamChannel>() {
                                 @Override
@@ -296,90 +200,14 @@ public class QuiclimeSession {
                             ch.pipeline().addLast(new ControlMessageCodec(), new SimpleChannelInboundHandler<ControlMessageCodec.ControlMessage>() {
                                 @Override
                                 protected void channelRead0(ChannelHandlerContext ctx, ControlMessageCodec.ControlMessage msg) {
-                                    if (msg instanceof ControlMessageCodec.DomainAssignmentCompleteMessageClientbound) {
-                                        state = State.STARTED;
-                                        if (!Agnos.isClient()) {
-                                            LOGGER.warn("e4mc running on Dedicated Server; This works, but isn't recommended as e4mc is designed for short-lived LAN servers");
-                                        }
-                                        String domain = ((ControlMessageCodec.DomainAssignmentCompleteMessageClientbound) msg).domain;
-                                        LOGGER.info("Domain assigned: {}", domain);
-                                        if (Agnos.isClient()) {
-                                            Component domainComponent = Mirror.literal(domain);
-                                            if (Config.INSTANCE.hideDomainInChat.value()) {
-                                                domainComponent = Mirror.translatable("text.e4mc_minecraft.hiddenDomain");
-                                            }
-                                            Component message = Mirror.append(Mirror.translatable(
-                                                    "text.e4mc_minecraft.domainAssigned",
-                                                    Mirror.withStyle(domainComponent, it ->
-                                                    it
-                                                            .withClickEvent(Mirror.copyToClipboard(domain))
-                                                            .withColor(ChatFormatting.GREEN)
-                                                            .withHoverEvent(Mirror.showText(Mirror.translatable("chat.copy.click"))))
-                                            ),
-                                                    Mirror.withStyle(Mirror.translatable("text.e4mc_minecraft.clickToStop"), it ->
-                                                            it
-                                                                    .withClickEvent(Mirror.runCommand("/e4mc stop"))
-                                                                    .withColor(ChatFormatting.GRAY)
-                                                    )
-                                            );
-                                            Mirror.addMessage(message);
-                                            if (E4mcClient.badurl) {
-                                                Mirror.addMessage(Mirror.translatable("text.e4mc_minecraft.poisonpill.badurl"));
-                                            }
-                                        }
-                                    }
-                                    if (msg instanceof ControlMessageCodec.RequestMessageBroadcastMessageClientbound) {
-                                        if (Agnos.isClient()) {
-                                            Mirror.addMessage(Mirror.literal(((ControlMessageCodec.RequestMessageBroadcastMessageClientbound) msg).message));
-                                        }
-                                    }
-                                    if (msg instanceof ControlMessageCodec.HasCapabilitiesMessageClientbound) {
-                                        var streamChannel = ctx.channel();
-                                        boolean hasDialtoneSidecar = false;
-                                        for (String cap : ((ControlMessageCodec.HasCapabilitiesMessageClientbound) msg).caps) {
-                                            if (cap.equals("dialtone_sidecar")) {
-                                                hasDialtoneSidecar = true;
-                                                break;
-                                            }
-                                        }
-                                        if (hasDialtoneSidecar && Config.INSTANCE.dialtoneHostEnabled.value()) {
-                                            new ServerBootstrap()
-                                                    .channel(DialtoneServerChannel.class)
-                                                    .handler(new ChannelInboundHandlerAdapter() {
-                                                        @Override
-                                                        public void userEventTriggered(ChannelHandlerContext ctx, Object evt) throws Exception {
-                                                            super.userEventTriggered(ctx, evt);
-                                                            if (evt instanceof DialtoneAddress addr) {
-                                                                var ticket = addr.actualAddress;
-                                                                if (Config.INSTANCE.dialtoneSanitizeTicket.value()) {
-                                                                    ticket = Endpoint.sanitizeTicket(ticket);
-                                                                }
-                                                                streamChannel
-                                                                        .writeAndFlush(new ControlMessageCodec.DialtoneRegisterTicketMessageServerbound("v1_" + ticket))
-                                                                        .addListener(ignored -> LOGGER.info("notified server of our ticket"));
-                                                            }
-                                                        }
-                                                    })
-                                                    .childHandler(handler)
-                                                    .group(group)
-                                                    .localAddress(new DialtoneAddress(""))
-                                                    .bind()
-                                                    .addListener(dialtoneChannelFuture -> {
-                                                        if (!dialtoneChannelFuture.isSuccess()) {
-                                                            fail(dialtoneChannelFuture.cause());
-                                                            throw new RuntimeException(dialtoneChannelFuture.cause());
-                                                        }
-                                                        dialtoneChannel = (DialtoneServerChannel) dialtoneChannelFuture.get();
-                                                    });
-                                        }
-                                    }
+                                    handleControlMessage(ctx.channel(), msg);
                                 }
                             });
                         }
                     }).addListener(it -> {
                         if (!it.isSuccess()) {
                             fail(it.cause());
-                            throw new RuntimeException(it.cause());
+                            return;
                         }
                         QuicStreamChannel streamChannel = (QuicStreamChannel) it.getNow();
                         LOGGER.info("control channel open: {}", streamChannel);
@@ -389,46 +217,113 @@ public class QuiclimeSession {
                         streamChannel
                                 .writeAndFlush(new ControlMessageCodec.RequestDomainAssignmentMessageServerbound())
                                 .addListener(ignored -> LOGGER.info("control channel write complete"));
-                        quicChannel.closeFuture().addListener(ignored -> datagramChannel.close());
                     });
                 });
             });
         } catch (Throwable e) {
             fail(e);
-            throw new RuntimeException(e);
+        }
+    }
+
+    void handleControlMessage(Channel controlChannel, ControlMessageCodec.ControlMessage msg) {
+        if (msg instanceof ControlMessageCodec.DomainAssignmentCompleteMessageClientbound assignment) {
+            if (lifecycle.markStarted()) {
+                LOGGER.info("Domain assigned: {}", assignment.domain);
+                notifier.domainAssigned(assignment.domain);
+            }
+        } else if (msg instanceof ControlMessageCodec.RequestMessageBroadcastMessageClientbound broadcast) {
+            notifier.broadcast(broadcast.message);
+        } else if (msg instanceof ControlMessageCodec.HasCapabilitiesMessageClientbound capabilities) {
+            if (Arrays.asList(capabilities.caps).contains("dialtone_sidecar") && Config.INSTANCE.dialtoneHostEnabled.value()) {
+                startDialtone(controlChannel);
+            }
+        }
+    }
+
+    private void startDialtone(Channel controlChannel) {
+        // Creating the endpoint may download the relay list and natives, which can't be done on the event loop
+        var thread = new Thread(() -> {
+            try {
+                if (lifecycle.isStopping()) {
+                    return;
+                }
+                var endpoint = DialtoneAmbientSession.createEndpoint();
+                if (lifecycle.isStopping()) {
+                    endpoint.close();
+                    return;
+                }
+                bindDialtone(controlChannel, endpoint);
+            } catch (Throwable e) {
+                onDialtoneFailed(e);
+            }
+        }, "e4mc_minecraft-dialtone-init");
+        thread.setDaemon(true);
+        thread.start();
+    }
+
+    private void bindDialtone(Channel controlChannel, Endpoint endpoint) {
+        new ServerBootstrap()
+                .channelFactory(() -> new DialtoneServerChannel(endpoint))
+                .handler(new ChannelInboundHandlerAdapter() {
+                    @Override
+                    public void userEventTriggered(ChannelHandlerContext ctx, Object evt) throws Exception {
+                        super.userEventTriggered(ctx, evt);
+                        if (evt instanceof DialtoneAddress addr) {
+                            var ticket = addr.actualAddress;
+                            if (Config.INSTANCE.dialtoneSanitizeTicket.value()) {
+                                ticket = Endpoint.sanitizeTicket(ticket);
+                            }
+                            controlChannel
+                                    .writeAndFlush(new ControlMessageCodec.DialtoneRegisterTicketMessageServerbound("v1_" + ticket))
+                                    .addListener(ignored -> LOGGER.info("notified server of our ticket"));
+                        }
+                    }
+                })
+                .childHandler(handler)
+                .group(group)
+                .localAddress(new DialtoneAddress(""))
+                .bind()
+                .addListener(future -> {
+                    if (future.isSuccess()) {
+                        adopt(((ChannelFuture) future).channel());
+                    } else {
+                        onDialtoneFailed(future.cause());
+                    }
+                });
+    }
+
+    /** Players can still join through the relay, so this isn't a failure of the session. */
+    void onDialtoneFailed(Throwable cause) {
+        LOGGER.warn("Failed to start Dialtone, continuing with only the relay", cause);
+    }
+
+    void onRelayInactive() {
+        // UNHEALTHY rather than STOPPED, as Dialtone may still be running and has to be cleaned up
+        if (lifecycle.markUnhealthy(new IOException("Relay connection closed unexpectedly"))) {
+            LOGGER.warn("Lost connection to the relay");
+            notifier.relayLost();
         }
     }
 
     private void fail(Throwable e) {
-        QuiclimeSession.this.state = State.UNHEALTHY;
-        failureCause = e;
-        E4mcClient.LOGGER.error("error in e4mc", e);
-        if (Agnos.isClient()) {
-            Mirror.addMessage(Mirror.translatable("text.e4mc_minecraft.error"));
-        }
-    }
-
-    private static void afterCloseIfPresent(Channel channel, Consumer<Boolean> callback) {
-        if (channel == null) {
-            callback.accept(false);
+        if (lifecycle.markUnhealthy(e)) {
+            LOGGER.error("error in e4mc", e);
+            notifier.error();
         } else {
-            channel.close().addListener(it -> callback.accept(true));
+            LOGGER.debug("error in e4mc after it already failed or was stopped", e);
         }
     }
 
-    public void stop() {
-        state = State.STOPPING;
-        afterCloseIfPresent(dialtoneChannel, q -> afterCloseIfPresent(quicChannel, a -> afterCloseIfPresent(datagramChannel, b -> state = State.STOPPED)));
+    private boolean adopt(Channel channel) {
+        return lifecycle.adopt(() -> {
+            var closed = new CompletableFuture<Void>();
+            channel.close().addListener(ignored -> closed.complete(null));
+            return closed;
+        });
     }
 
-
-    private static ByteBuf writeVarInt(ByteBuf buf, int value) {
-        while ((value & 0xffffff80) != 0) {
-            buf.writeByte(value & 0x7F | 0x80);
-            value >>>= 7;
-        }
-
-        buf.writeByte(value);
-        return buf;
+    @Override
+    public CompletableFuture<Void> stop() {
+        return lifecycle.stop();
     }
 }

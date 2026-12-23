@@ -5,9 +5,6 @@ import com.google.gson.Gson;
 import java.io.ByteArrayOutputStream;
 import java.io.PrintStream;
 import java.net.URI;
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.security.MessageDigest;
@@ -30,10 +27,10 @@ public class Doctor {
         }
         result.append("\n");
         result.append("QuiclimeSession recorded exception:\n");
-        var session = E4mcClient.session;
-        if (session != null && session.failureCause != null) {
+        var session = E4mcClient.SESSION.get();
+        if (session != null && session.failureCause() != null) {
             var baos = new ByteArrayOutputStream();
-            session.failureCause.printStackTrace(new PrintStream(baos, true, StandardCharsets.UTF_8));
+            session.failureCause().printStackTrace(new PrintStream(baos, true, StandardCharsets.UTF_8));
             result.append(baos.toString(StandardCharsets.UTF_8));
             result.append("\n");
         } else {
@@ -41,11 +38,7 @@ public class Doctor {
         }
         result.append("natives CDN test results:\n");
         try {
-            var httpClient = HttpClient.newHttpClient();
-            var request = HttpRequest
-                    .newBuilder(new URI("https://natives.e4mc.link/doctor-test-target"))
-                    .build();
-            var response = httpClient.send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            var response = Http.get(new URI("https://natives.e4mc.link/doctor-test-target"));
             var exceptional = false;
             if (response.statusCode() != 200) {
                 exceptional = true;
@@ -76,12 +69,7 @@ public class Doctor {
                 result.append("using broker ");
                 result.append(Config.INSTANCE.brokerUrl.value());
                 result.append("\n");
-                var httpClient = HttpClient.newHttpClient();
-                var request = HttpRequest
-                        .newBuilder(new URI(Config.INSTANCE.brokerUrl.value()))
-                        .header("Accept", "application/json")
-                        .build();
-                var response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
+                var response = Http.get(new URI(Config.INSTANCE.brokerUrl.value()), "Accept", "application/json");
                 var exceptional = false;
                 if (response.statusCode() != 200) {
                     exceptional = true;
@@ -122,11 +110,7 @@ public class Doctor {
             result.append("host is not standard. not attempting ping.\n");
         } else {
             try {
-                var httpClient = HttpClient.newHttpClient();
-                var request = HttpRequest
-                        .newBuilder(new URI(String.format("https://%s/ping", brokerResponse.host)))
-                        .build();
-                var response = httpClient.send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+                var response = Http.get(new URI(String.format("https://%s/ping", brokerResponse.host)));
                 var exceptional = false;
                 if (response.statusCode() != 200) {
                     exceptional = true;

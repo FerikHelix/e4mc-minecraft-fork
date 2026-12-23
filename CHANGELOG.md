@@ -1,5 +1,18 @@
 # Changelog
 
+## 6.2.4
+
+- Fixed the world still becoming public if e4mc was stopped, or the world was closed, while e4mc was still connecting.
+- Fixed longer messages from the relay breaking the connection to it.
+- Fixed `/e4mc restart` doing nothing while the world was being shared. Note that restarting gives the world a new domain.
+- Fixed failure messages of `/e4mc` commands not being shown.
+- Fixed Dialtone resolvers being used even though they don't belong to the server's domain.
+- Fixed various issues when closing Dialtone connections.
+- The host is now told when the connection to the relay is lost.
+- Dialtone failing to start no longer affects hosting through the relay.
+- Players with a slow Dialtone connection no longer cause lag for others.
+- Connecting to an unresponsive service now gives up after 10 seconds instead of hanging.
+
 ## 6.2.3
 
 - Updated dependencies.

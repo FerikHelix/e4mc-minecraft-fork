@@ -37,22 +37,14 @@ public abstract class ServerConnectionListenerMixin {
     @Inject(method = "startTcpServerListener", at = @At(value = "TAIL"))
     private void interceptGroup(InetAddress inetAddress, int i, CallbackInfo ci) {
         if (Config.INSTANCE.hostEnabled.value()) {
-            E4mcClient.session = new QuiclimeSession(e4mc$childHandler, e4mc$group);
-            e4mc$childHandler = null;
-            e4mc$group = null;
-            E4mcClient.session.startAsync();
-        } else {
-            e4mc$childHandler = null;
-            e4mc$group = null;
+            E4mcClient.SESSION.start(new QuiclimeSession(e4mc$childHandler, e4mc$group));
         }
+        e4mc$childHandler = null;
+        e4mc$group = null;
     }
 
     @Inject(method = "stop", at = @At(value = "HEAD"))
     private void interceptStop(CallbackInfo ci) {
-        QuiclimeSession session = E4mcClient.session;
-        if ((session != null) && (session.state != QuiclimeSession.State.STOPPED)) {
-            session.stop();
-            E4mcClient.session = null;
-        }
+        E4mcClient.SESSION.clear();
     }
 }

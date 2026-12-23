@@ -17,3 +17,11 @@ classes/
 .vscode
 .settings
 *.launch
+
+# AI tools
+.agents/
+.claude/
+openspec/
+AGENTS.md
+CLAUDE.md
+CLAUDE.local.md

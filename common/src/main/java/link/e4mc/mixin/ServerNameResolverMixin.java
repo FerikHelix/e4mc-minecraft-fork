@@ -2,8 +2,10 @@ package link.e4mc.mixin;
 
 import link.e4mc.Config;
 import link.e4mc.E4mcClient;
+import link.e4mc.Http;
 import link.e4mc.SmugglersInetSocketAddress;
 import link.e4mc.TicketSmuggler;
+import link.e4mc.dialtone.DialtoneResolver;
 import net.minecraft.client.multiplayer.resolver.*;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
@@ -14,10 +16,6 @@ import javax.naming.directory.Attribute;
 import javax.naming.directory.Attributes;
 import javax.naming.directory.DirContext;
 import javax.naming.directory.InitialDirContext;
-import java.net.URI;
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
 import java.util.Hashtable;
 import java.util.Optional;
 
@@ -49,15 +47,13 @@ public class ServerNameResolverMixin {
                                 var attr = attrs.next();
                                 if (attr instanceof String str && str.startsWith("e4mc-dialtone-resolver=")) {
                                     var resolverAddr = str.substring(23);
-                                    if (!serverAddress.getHost().endsWith(resolverAddr)) {
+                                    var ticketUri = DialtoneResolver.ticketUri(serverAddress.getHost(), resolverAddr);
+                                    if (ticketUri.isEmpty()) {
                                         E4mcClient.LOGGER.warn("Ignoring resolver addr {} as it's not a suffix of the target address", resolverAddr);
+                                        continue;
                                     }
-                                    var httpClient = HttpClient.newHttpClient();
-                                    var request = HttpRequest
-                                            .newBuilder(new URI(String.format("https://" + resolverAddr + "/.well-known/dialtone_ticket/" + serverAddress.getHost())))
-                                            .build();
-                                    E4mcClient.LOGGER.info("req: {}", request);
-                                    var response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
+                                    E4mcClient.LOGGER.info("req: {}", ticketUri.get());
+                                    var response = Http.get(ticketUri.get());
                                     E4mcClient.LOGGER.info("resp: {}", response);
                                     if (response.statusCode() == 200 && response.body().startsWith("v1_")) {
                                         ((TicketSmuggler) (Object) serverAddress).e4mc$setSmuggledTicket(response.body().substring(3));
@@ -66,7 +62,8 @@ public class ServerNameResolverMixin {
                                 }
                             }
                         }
-                    } catch (Throwable ignored) {
+                    } catch (Throwable e) {
+                        E4mcClient.LOGGER.debug("No Dialtone ticket for {}, connecting normally", serverAddress.getHost(), e);
                     }
                 }
                 return Optional.empty();
